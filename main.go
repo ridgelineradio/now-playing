@@ -1,14 +1,17 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	_ "github.com/alexbrainman/odbc"
 	"github.com/fsnotify/fsnotify"
 	"github.com/kardianos/service"
 	"github.com/slack-go/slack"
@@ -17,11 +20,18 @@ import (
 )
 
 type Config struct {
-	SlackBotToken string `json:"slack_bot_token"`
-	SlackAppToken string `json:"slack_app_token"`
-	ChannelID     string `json:"channel_id"`
-	FilePath      string `json:"file_path"`
-	LogFile       string `json:"log_file"`
+	SlackBotToken   string          `json:"slack_bot_token"`
+	SlackAppToken   string          `json:"slack_app_token"`
+	ChannelID       string          `json:"channel_id"`
+	FilePath        string          `json:"file_path"`
+	LogFile         string          `json:"log_file"`
+	DatabasePath    string          `json:"database_path"`
+	CategoryMapping CategoryMapping `json:"category_mapping"`
+}
+
+type CategoryMapping struct {
+	OnDownvote map[string]string `json:"on_downvote"`
+	OnUpvote   map[string]string `json:"on_upvote"`
 }
 
 // fileWriter opens and closes the log file for each write operation
@@ -309,10 +319,14 @@ func handleReaction(api *slack.Client, event *slackevents.ReactionAddedEvent, ad
 	switch event.Reaction {
 	case "+1", "thumbsup":
 		logger.Printf("Thumbs up for: %s", song)
-		// TODO: Store upvote in database
+		if err := updateSongCategory(song, config.CategoryMapping.OnUpvote); err != nil {
+			logger.Printf("Failed to update category for upvote: %v", err)
+		}
 	case "-1", "thumbsdown":
 		logger.Printf("Thumbs down for: %s", song)
-		// TODO: Store downvote in database
+		if err := updateSongCategory(song, config.CategoryMapping.OnDownvote); err != nil {
+			logger.Printf("Failed to update category for downvote: %v", err)
+		}
 	}
 }
 
@@ -356,4 +370,78 @@ func parseSongFromMessage(messageText string) string {
 	}
 
 	return ""
+}
+
+func parseSongInfo(song string) (artist, title string, err error) {
+	// Expected format: "Artist - Title"
+	parts := strings.SplitN(song, " - ", 2)
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid song format, expected 'Artist - Title'")
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
+}
+
+func updateSongCategory(song string, categoryMap map[string]string) error {
+	artist, title, err := parseSongInfo(song)
+	if err != nil {
+		return fmt.Errorf("failed to parse song info: %w", err)
+	}
+
+	logger.Printf("Updating category for artist='%s', title='%s'", artist, title)
+
+	// Open ODBC connection using database/sql
+	connStr := fmt.Sprintf("Driver={Microsoft Access Driver (*.mdb, *.accdb)};DBQ=%s;", config.DatabasePath)
+	db, err := sql.Open("odbc", connStr)
+	if err != nil {
+		return fmt.Errorf("failed to open database: %w", err)
+	}
+	defer db.Close()
+
+	// Find the song by joining Songs and Artists tables
+	query := `
+		SELECT Songs.ID, Songs.Category
+		FROM Songs
+		INNER JOIN Artists ON Songs.Artist = Artists.ID
+		WHERE Songs.Title = ? AND Artists.Name = ?
+	`
+
+	rows, err := db.Query(query, title, artist)
+	if err != nil {
+		return fmt.Errorf("failed to execute query: %w", err)
+	}
+	defer rows.Close()
+
+	// Check if song was found
+	if !rows.Next() {
+		logger.Printf("Song not found in database: %s - %s", artist, title)
+		return nil
+	}
+
+	// Get current category
+	var songID int
+	var currentCategory string
+	err = rows.Scan(&songID, &currentCategory)
+	if err != nil {
+		return fmt.Errorf("failed to scan row: %w", err)
+	}
+
+	logger.Printf("Current category: %s", currentCategory)
+
+	// Check if current category is in the mapping
+	newCategory, exists := categoryMap[currentCategory]
+	if !exists {
+		logger.Printf("Current category '%s' not in mapping, skipping update", currentCategory)
+		return nil
+	}
+
+	logger.Printf("Updating category from '%s' to '%s'", currentCategory, newCategory)
+
+	// Update the category
+	_, err = db.Exec("UPDATE Songs SET Category = ? WHERE ID = ?", newCategory, songID)
+	if err != nil {
+		return fmt.Errorf("failed to update category: %w", err)
+	}
+
+	logger.Printf("Successfully updated category to '%s'", newCategory)
+	return nil
 }

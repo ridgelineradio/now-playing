@@ -3,5 +3,16 @@
   "slack_app_token": "xapp-your-app-token-here",
   "channel_id": "C1234567890",
   "file_path": "C:\\path\\to\\nowplaying.txt",
-  "log_file": "now-playing.log"
+  "log_file": "now-playing.log",
+  "database_path": "C:\\path\\to\\m1.mdb",
+  "category_mapping": {
+    "on_downvote": {
+      "A": "B",
+      "B": "C"
+    },
+    "on_upvote": {
+      "C": "B",
+      "B": "A"
+    }
+  }
 }
