@@ -389,7 +389,7 @@ func updateSongCategory(song string, categoryMap map[string]string) error {
 
 	logger.Printf("Updating category for artist='%s', title='%s'", artist, title)
 
-	// Open ODBC connection using database/sql
+	// Open ODBC connection with minimal-change parameters
 	connStr := fmt.Sprintf("Driver={Microsoft Access Driver (*.mdb, *.accdb)};DBQ=%s;", config.DatabasePath)
 	db, err := sql.Open("odbc", connStr)
 	if err != nil {
@@ -424,8 +424,9 @@ func updateSongCategory(song string, categoryMap map[string]string) error {
 	if err != nil {
 		return fmt.Errorf("failed to scan row: %w", err)
 	}
+	rows.Close()
 
-	logger.Printf("Current category: %s", currentCategory)
+	logger.Printf("Song ID: %d, Current category: %s", songID, currentCategory)
 
 	// Check if current category is in the mapping
 	newCategory, exists := categoryMap[currentCategory]
@@ -436,12 +437,39 @@ func updateSongCategory(song string, categoryMap map[string]string) error {
 
 	logger.Printf("Updating category from '%s' to '%s'", currentCategory, newCategory)
 
-	// Update the category
-	_, err = db.Exec("UPDATE Songs SET Category = ? WHERE ID = ?", newCategory, songID)
+	// Get the new rank for the target category
+	var maxRank sql.NullInt64
+	err = db.QueryRow("SELECT MAX(Rank) FROM CatItems WHERE Category = ?", newCategory).Scan(&maxRank)
 	if err != nil {
-		return fmt.Errorf("failed to update category: %w", err)
+		return fmt.Errorf("failed to get max rank: %w", err)
 	}
 
-	logger.Printf("Successfully updated category to '%s'", newCategory)
+	newRank := 1
+	if maxRank.Valid {
+		newRank = int(maxRank.Int64) + 1
+	}
+	logger.Printf("New rank will be: %d", newRank)
+
+	// Update the Songs table
+	result, err := db.Exec("UPDATE Songs SET Category = ? WHERE ID = ?", newCategory, songID)
+	if err != nil {
+		return fmt.Errorf("failed to update Songs table: %w", err)
+	}
+	rowsAffected, _ := result.RowsAffected()
+	logger.Printf("Songs table: %d row(s) updated", rowsAffected)
+
+	// Update the CatItems table
+	result, err = db.Exec(`
+		UPDATE CatItems
+		SET Category = ?, Rank = ?, PlayCredits = 0, LastPlayId = 0
+		WHERE Song = ?
+	`, newCategory, newRank, songID)
+	if err != nil {
+		return fmt.Errorf("failed to update CatItems table: %w", err)
+	}
+	rowsAffected, _ = result.RowsAffected()
+	logger.Printf("CatItems table: %d row(s) updated", rowsAffected)
+
+	logger.Printf("Successfully updated category to '%s' with rank %d", newCategory, newRank)
 	return nil
 }
