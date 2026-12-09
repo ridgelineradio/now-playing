@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -162,4 +163,14 @@ func TestSetCategoryPermanentFailures(t *testing.T) {
 			t.Fatalf("%s: err=%v calls=%d (want error, no retry)", name, err, n)
 		}
 	}
+}
+
+func TestDescribeJSONErrorSingleBackslash(t *testing.T) {
+	data := []byte("{\n  \"playoutone\": {\n    \"connection_string\": \"Server=localhost\\p1sqlexpress;\"\n  }\n}")
+	var c Config
+	msg := describeJSONError(data, json.Unmarshal(data, &c))
+	if !strings.Contains(msg, "line 3") || !strings.Contains(msg, "backslashes") {
+		t.Fatalf("unhelpful message: %s", msg)
+	}
+	t.Log(msg)
 }

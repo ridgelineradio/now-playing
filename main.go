@@ -114,14 +114,15 @@ func main() {
 }
 
 func (p *program) Start(s service.Service) error {
-	// Load configuration
-	if err := loadConfig(); err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
-	}
-
-	// Setup logging
-	if err := setupLogging(); err != nil {
-		return fmt.Errorf("failed to setup logging: %w", err)
+	if err := p.setup(); err != nil {
+		// The log file isn't available yet, so report startup failures to the
+		// system log (Windows Event Viewer) and stderr; otherwise Windows only
+		// shows a generic "Incorrect function".
+		if sl, lerr := s.SystemLogger(nil); lerr == nil {
+			sl.Error(err.Error())
+		}
+		fmt.Fprintln(os.Stderr, err)
+		return err
 	}
 
 	logger.Println("Starting Now Playing bot...")
@@ -171,6 +172,16 @@ func (p *program) Stop(s service.Service) error {
 	return nil
 }
 
+func (p *program) setup() error {
+	if err := loadConfig(); err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+	if err := setupLogging(); err != nil {
+		return fmt.Errorf("failed to setup logging: %w", err)
+	}
+	return nil
+}
+
 func loadConfig() error {
 	exePath, err := os.Executable()
 	if err != nil {
@@ -185,10 +196,39 @@ func loadConfig() error {
 	}
 
 	if err := json.Unmarshal(data, &config); err != nil {
-		return fmt.Errorf("failed to parse config: %w", err)
+		return fmt.Errorf("failed to parse %s: %s", configPath, describeJSONError(data, err))
 	}
 
 	return nil
+}
+
+// describeJSONError adds the line and column to JSON syntax/type errors.
+// The most common mistake is a single backslash in a Windows path
+// ("localhost\p1sqlexpress" must be written with two backslashes).
+func describeJSONError(data []byte, err error) string {
+	var offset int64 = -1
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syn):
+		offset = syn.Offset
+	case errors.As(err, &typ):
+		offset = typ.Offset
+	}
+	if offset < 0 {
+		return err.Error()
+	}
+	if offset > int64(len(data)) {
+		offset = int64(len(data))
+	}
+	before := string(data[:offset])
+	line := strings.Count(before, "\n") + 1
+	col := len(before) - strings.LastIndex(before, "\n")
+	msg := fmt.Sprintf("%v (line %d, column %d)", err, line, col)
+	if strings.Contains(err.Error(), "invalid character") && strings.Contains(err.Error(), "escape") {
+		msg += " - backslashes in JSON strings must be doubled, e.g. C:\\\\path or localhost\\\\p1sqlexpress"
+	}
+	return msg
 }
 
 func setupLogging() error {
