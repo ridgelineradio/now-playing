@@ -1,8 +1,9 @@
 package main
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/alexbrainman/odbc"
 	"github.com/fsnotify/fsnotify"
 	"github.com/kardianos/service"
 	"github.com/slack-go/slack"
@@ -20,13 +20,24 @@ import (
 )
 
 type Config struct {
-	SlackBotToken   string          `json:"slack_bot_token"`
-	SlackAppToken   string          `json:"slack_app_token"`
-	ChannelID       string          `json:"channel_id"`
-	FilePath        string          `json:"file_path"`
-	LogFile         string          `json:"log_file"`
-	DatabasePath    string          `json:"database_path"`
-	CategoryMapping CategoryMapping `json:"category_mapping"`
+	SlackBotToken   string           `json:"slack_bot_token"`
+	SlackAppToken   string           `json:"slack_app_token"`
+	ChannelID       string           `json:"channel_id"`
+	FilePath        string           `json:"file_path"`
+	LogFile         string           `json:"log_file"`
+	MusicOne        MusicOneConfig   `json:"musicone"`
+	PlayoutOne      PlayoutOneConfig `json:"playoutone"`
+	CategoryMapping CategoryMapping  `json:"category_mapping"`
+}
+
+type MusicOneConfig struct {
+	APIKey  string `json:"api_key"`
+	BaseURL string `json:"base_url"` // optional, defaults to https://api.musicone.io
+}
+
+type PlayoutOneConfig struct {
+	ConnectionString string `json:"connection_string"` // ODBC connection string for PlayoutONE's SQL Server database
+	LookupQuery      string `json:"lookup_query"`      // optional, see defaultLookupQuery
 }
 
 type CategoryMapping struct {
@@ -54,11 +65,21 @@ type program struct {
 	api    *slack.Client
 }
 
+// categorySetter pushes a category change for a cart to MusicOne.
+type categorySetter interface {
+	SetCategory(ctx context.Context, cartID, category string) (string, error)
+}
+
 var (
 	config        Config
 	logger        *log.Logger
 	lastContent   string
 	lastMessageTS string
+
+	songCatalog  cartLookup
+	musicOne     categorySetter
+	serviceCtx   context.Context
+	cancelServer context.CancelFunc
 )
 
 func main() {
@@ -107,6 +128,13 @@ func (p *program) Start(s service.Service) error {
 
 	p.exit = make(chan struct{})
 
+	serviceCtx, cancelServer = context.WithCancel(context.Background())
+	songCatalog = &PlayoutOneDB{
+		ConnectionString: config.PlayoutOne.ConnectionString,
+		Query:            config.PlayoutOne.LookupQuery,
+	}
+	musicOne = NewMusicOneClient(config.MusicOne.BaseURL, config.MusicOne.APIKey)
+
 	// Start should not block. Do the actual work async.
 	go p.run()
 	return nil
@@ -136,6 +164,9 @@ func (p *program) run() {
 
 func (p *program) Stop(s service.Service) error {
 	logger.Println("Stopping Now Playing bot...")
+	if cancelServer != nil {
+		cancelServer()
+	}
 	close(p.exit)
 	return nil
 }
@@ -319,14 +350,18 @@ func handleReaction(api *slack.Client, event *slackevents.ReactionAddedEvent, ad
 	switch event.Reaction {
 	case "+1", "thumbsup":
 		logger.Printf("Thumbs up for: %s", song)
-		if err := updateSongCategory(song, config.CategoryMapping.OnUpvote); err != nil {
-			logger.Printf("Failed to update category for upvote: %v", err)
-		}
+		go func() {
+			if err := updateSongCategory(serviceCtx, song, config.CategoryMapping.OnUpvote, songCatalog, musicOne); err != nil {
+				logger.Printf("Failed to update category for upvote: %v", err)
+			}
+		}()
 	case "-1", "thumbsdown":
 		logger.Printf("Thumbs down for: %s", song)
-		if err := updateSongCategory(song, config.CategoryMapping.OnDownvote); err != nil {
-			logger.Printf("Failed to update category for downvote: %v", err)
-		}
+		go func() {
+			if err := updateSongCategory(serviceCtx, song, config.CategoryMapping.OnDownvote, songCatalog, musicOne); err != nil {
+				logger.Printf("Failed to update category for downvote: %v", err)
+			}
+		}()
 	}
 }
 
@@ -381,95 +416,49 @@ func parseSongInfo(song string) (artist, title string, err error) {
 	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
 }
 
-func updateSongCategory(song string, categoryMap map[string]string) error {
+// updateSongCategory finds the song's cart and current category in PlayoutONE,
+// maps the category through categoryMap, and pushes the new category to
+// MusicOne Cloud. Songs whose current category is not in the map are left alone.
+func updateSongCategory(ctx context.Context, song string, categoryMap map[string]string, catalog cartLookup, m1 categorySetter) error {
 	artist, title, err := parseSongInfo(song)
 	if err != nil {
 		return fmt.Errorf("failed to parse song info: %w", err)
 	}
 
-	logger.Printf("Updating category for artist='%s', title='%s'", artist, title)
+	logger.Printf("Looking up cart for artist='%s', title='%s'", artist, title)
 
-	// Open ODBC connection with minimal-change parameters
-	connStr := fmt.Sprintf("Driver={Microsoft Access Driver (*.mdb, *.accdb)};DBQ=%s;", config.DatabasePath)
-	db, err := sql.Open("odbc", connStr)
-	if err != nil {
-		return fmt.Errorf("failed to open database: %w", err)
-	}
-	defer db.Close()
-
-	// Find the song by joining Songs and Artists tables
-	query := `
-		SELECT Songs.ID, Songs.Category
-		FROM Songs
-		INNER JOIN Artists ON Songs.Artist = Artists.ID
-		WHERE Songs.Title = ? AND Artists.Name = ?
-	`
-
-	rows, err := db.Query(query, title, artist)
-	if err != nil {
-		return fmt.Errorf("failed to execute query: %w", err)
-	}
-	defer rows.Close()
-
-	// Check if song was found
-	if !rows.Next() {
-		logger.Printf("Song not found in database: %s - %s", artist, title)
+	info, err := catalog.Lookup(ctx, artist, title)
+	if errors.Is(err, errCartNotFound) {
+		logger.Printf("Song not found in PlayoutONE: %s - %s", artist, title)
 		return nil
 	}
-
-	// Get current category
-	var songID int
-	var currentCategory string
-	err = rows.Scan(&songID, &currentCategory)
 	if err != nil {
-		return fmt.Errorf("failed to scan row: %w", err)
+		return err
 	}
-	rows.Close()
 
-	logger.Printf("Song ID: %d, Current category: %s", songID, currentCategory)
+	logger.Printf("Cart: %s, Current category: %s", info.CartID, info.Category)
 
-	// Check if current category is in the mapping
-	newCategory, exists := categoryMap[currentCategory]
+	newCategory, exists := categoryMap[info.Category]
 	if !exists {
-		logger.Printf("Current category '%s' not in mapping, skipping update", currentCategory)
+		logger.Printf("Current category '%s' not in mapping, skipping update", info.Category)
 		return nil
 	}
 
-	logger.Printf("Updating category from '%s' to '%s'", currentCategory, newCategory)
+	logger.Printf("Updating cart %s category from '%s' to '%s' in MusicOne", info.CartID, info.Category, newCategory)
 
-	// Get the new rank for the target category
-	var maxRank sql.NullInt64
-	err = db.QueryRow("SELECT MAX(Rank) FROM CatItems WHERE Category = ?", newCategory).Scan(&maxRank)
+	result, err := m1.SetCategory(ctx, info.CartID, newCategory)
 	if err != nil {
-		return fmt.Errorf("failed to get max rank: %w", err)
+		return fmt.Errorf("MusicOne sync failed for cart %s: %w", info.CartID, err)
 	}
 
-	newRank := 1
-	if maxRank.Valid {
-		newRank = int(maxRank.Int64) + 1
+	switch result {
+	case "updated":
+		logger.Printf("MusicOne updated cart %s to category '%s'", info.CartID, newCategory)
+	case "created":
+		// /sync/media is an upsert: a cart MusicOne didn't know about gets created.
+		logger.Printf("WARNING: MusicOne had no record for cart %s and created one (category '%s') - check MusicOne", info.CartID, newCategory)
+	default:
+		logger.Printf("MusicOne returned '%s' for cart %s", result, info.CartID)
 	}
-	logger.Printf("New rank will be: %d", newRank)
-
-	// Update the Songs table
-	result, err := db.Exec("UPDATE Songs SET Category = ? WHERE ID = ?", newCategory, songID)
-	if err != nil {
-		return fmt.Errorf("failed to update Songs table: %w", err)
-	}
-	rowsAffected, _ := result.RowsAffected()
-	logger.Printf("Songs table: %d row(s) updated", rowsAffected)
-
-	// Update the CatItems table
-	result, err = db.Exec(`
-		UPDATE CatItems
-		SET Category = ?, Rank = ?, PlayCredits = 0, LastPlayId = 0
-		WHERE Song = ?
-	`, newCategory, newRank, songID)
-	if err != nil {
-		return fmt.Errorf("failed to update CatItems table: %w", err)
-	}
-	rowsAffected, _ = result.RowsAffected()
-	logger.Printf("CatItems table: %d row(s) updated", rowsAffected)
-
-	logger.Printf("Successfully updated category to '%s' with rank %d", newCategory, newRank)
 	return nil
 }

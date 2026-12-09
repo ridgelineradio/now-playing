@@ -7,6 +7,7 @@ A Windows service that monitors a text file for changes and posts updates to Sla
 - Monitors a text file for changes in real-time
 - Posts "Now playing: {content}" messages to a specified Slack channel
 - Listens for reactions (thumbs up/down) on posted messages via Socket Mode
+- On 👍/👎, moves the song to another category in MusicOne Cloud (via the Sync API)
 - Runs as a Windows service
 - JSON-based configuration (no environment variables)
 - Logs errors to a local file
@@ -27,7 +28,11 @@ A Windows service that monitors a text file for changes and posts updates to Sla
      - `reaction_added`
      - `reaction_removed`
 
-2. **Go** (for building from source):
+2. **MusicOne Cloud API key**: MusicOne → Preferences → Automation Software (one key per organisation).
+
+3. **PlayoutONE database access**: the [Microsoft ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) on the machine running the bot, and a SQL login that can read `PlayoutONE_Standard`.
+
+4. **Go** (for building from source):
    - Go 1.19 or later
 
 ## Installation
@@ -52,15 +57,15 @@ GOOS=windows GOARCH=amd64 go build -o now-playing.exe
 1. Copy `config.json.example` to `config.json` in the same directory as `now-playing.exe`
 2. Edit `config.json` with your settings:
 
-```json
-{
-  "slack_bot_token": "xoxb-your-bot-token-here",
-  "slack_app_token": "xapp-your-app-token-here",
-  "channel_id": "C1234567890",
-  "file_path": "C:\\path\\to\\nowplaying.txt",
-  "log_file": "now-playing.log"
-}
-```
+See `config.json.example`. Beyond the Slack and file settings:
+
+| Key | Purpose |
+|-----|---------|
+| `musicone.api_key` | MusicOne organisation API key |
+| `musicone.base_url` | Optional; defaults to `https://api.musicone.io` |
+| `playoutone.connection_string` | ODBC connection string for PlayoutONE's SQL Server (`<host>\\p1sqlexpress`, database `PlayoutONE_Standard`) |
+| `playoutone.lookup_query` | Optional override for the cart lookup (see below) |
+| `category_mapping.on_downvote` / `on_upvote` | Current category name → new category name |
 
 **Finding your Channel ID**:
 - Right-click on the channel in Slack → View channel details
@@ -114,23 +119,34 @@ Press `Ctrl+C` to stop.
 1. The bot monitors the specified file for changes using filesystem notifications
 2. When the file content changes, it posts a message to Slack: "Now playing: {content}"
 3. The bot maintains a Socket Mode connection to receive reaction events
-4. When users add 👍 or 👎 reactions to the bot's messages, events are logged (ready for custom handling)
+4. When users add 👍 or 👎 reactions to the bot's messages, the song's category is updated in MusicOne Cloud (see below)
 
 ## Reaction Handling
 
-The bot currently logs thumbs up and thumbs down reactions. To add custom logic:
+When someone adds 👍 or 👎 to a "Now playing" message:
 
-Edit `main.go` in the `handleReaction` function (lines 232-238):
+1. The song is parsed from the message as `Artist - Title`.
+2. The bot looks the song up in PlayoutONE's database to get its cart ID (`Audio.UID`) and current category name (`Category.Category`).
+3. The current category is run through `category_mapping` (`on_upvote` or `on_downvote`). If it isn't in the map, nothing happens.
+4. The new category is pushed to MusicOne Cloud with `POST /sync/media` (`{"items":[{"cartId": …, "category": …}]}`).
 
-```go
-case "+1", "thumbsup":
-    logger.Printf("Thumbs up received - handler placeholder")
-    // Add your custom logic here
+Temporary MusicOne failures (network errors, 5xx, `station_restoring`, `station_import_in_progress`) are retried with backoff (30s, 1m, 2m, 4m). The change then reaches PlayoutONE through MusicOne's normal sync.
 
-case "-1", "thumbsdown":
-    logger.Printf("Thumbs down received - handler placeholder")
-    // Add your custom logic here
-```
+Notes:
+- `/sync/media` is an upsert. If MusicOne has no record for the cart, it **creates** one; the bot logs a `WARNING` when that happens.
+- The legacy Music 1 version also reset rank and play credits in `CatItems`. MusicOne Cloud manages that itself; the Sync API has no fields for it.
+- The default lookup query is:
+
+  ```sql
+  SELECT TOP 1 a.UID, c.Category
+  FROM Audio a LEFT JOIN Category c ON a.Category = c.ID
+  WHERE a.Title = ? AND a.Artist = ?
+  ORDER BY a.ID DESC
+  ```
+
+  Set `playoutone.lookup_query` to override it. It must take `title, artist` and return `cart ID, category name`.
+
+The legacy Music 1 (Access `.mdb`) implementation lives on the `music1` branch.
 
 ## Logging
 

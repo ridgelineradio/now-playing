@@ -4,7 +4,12 @@
   "channel_id": "C1234567890",
   "file_path": "C:\\path\\to\\nowplaying.txt",
   "log_file": "now-playing.log",
-  "database_path": "C:\\path\\to\\m1.mdb",
+  "musicone": {
+    "api_key": "your-musicone-org-api-key"
+  },
+  "playoutone": {
+    "connection_string": "Driver={ODBC Driver 18 for SQL Server};Server=localhost\\p1sqlexpress;Database=PlayoutONE_Standard;UID=playoutone_apps;PWD=your-password;TrustServerCertificate=yes;"
+  },
   "category_mapping": {
     "on_downvote": {
       "A": "B",
