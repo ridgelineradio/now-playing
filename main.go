@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -17,11 +20,29 @@ import (
 )
 
 type Config struct {
-	SlackBotToken string `json:"slack_bot_token"`
-	SlackAppToken string `json:"slack_app_token"`
-	ChannelID     string `json:"channel_id"`
-	FilePath      string `json:"file_path"`
-	LogFile       string `json:"log_file"`
+	SlackBotToken   string           `json:"slack_bot_token"`
+	SlackAppToken   string           `json:"slack_app_token"`
+	ChannelID       string           `json:"channel_id"`
+	FilePath        string           `json:"file_path"`
+	LogFile         string           `json:"log_file"`
+	MusicOne        MusicOneConfig   `json:"musicone"`
+	PlayoutOne      PlayoutOneConfig `json:"playoutone"`
+	CategoryMapping CategoryMapping  `json:"category_mapping"`
+}
+
+type MusicOneConfig struct {
+	APIKey  string `json:"api_key"`
+	BaseURL string `json:"base_url"` // optional, defaults to https://api.musicone.io
+}
+
+type PlayoutOneConfig struct {
+	ConnectionString string `json:"connection_string"` // ODBC connection string for PlayoutONE's SQL Server database
+	LookupQuery      string `json:"lookup_query"`      // optional, see defaultLookupQuery
+}
+
+type CategoryMapping struct {
+	OnDownvote map[string]string `json:"on_downvote"`
+	OnUpvote   map[string]string `json:"on_upvote"`
 }
 
 // fileWriter opens and closes the log file for each write operation
@@ -44,11 +65,21 @@ type program struct {
 	api    *slack.Client
 }
 
+// categorySetter moves a cart into another category in MusicOne.
+type categorySetter interface {
+	SetCategory(ctx context.Context, cartID, category string) ([]StationMove, error)
+}
+
 var (
 	config        Config
 	logger        *log.Logger
 	lastContent   string
 	lastMessageTS string
+
+	songCatalog  cartLookup
+	musicOne     categorySetter
+	serviceCtx   context.Context
+	cancelServer context.CancelFunc
 )
 
 func main() {
@@ -83,19 +114,27 @@ func main() {
 }
 
 func (p *program) Start(s service.Service) error {
-	// Load configuration
-	if err := loadConfig(); err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
-	}
-
-	// Setup logging
-	if err := setupLogging(); err != nil {
-		return fmt.Errorf("failed to setup logging: %w", err)
+	if err := p.setup(); err != nil {
+		// The log file isn't available yet, so report startup failures to the
+		// system log (Windows Event Viewer) and stderr; otherwise Windows only
+		// shows a generic "Incorrect function".
+		if sl, lerr := s.SystemLogger(nil); lerr == nil {
+			sl.Error(err.Error())
+		}
+		fmt.Fprintln(os.Stderr, err)
+		return err
 	}
 
 	logger.Println("Starting Now Playing bot...")
 
 	p.exit = make(chan struct{})
+
+	serviceCtx, cancelServer = context.WithCancel(context.Background())
+	songCatalog = &PlayoutOneDB{
+		ConnectionString: config.PlayoutOne.ConnectionString,
+		Query:            config.PlayoutOne.LookupQuery,
+	}
+	musicOne = NewMusicOneClient(config.MusicOne.BaseURL, config.MusicOne.APIKey)
 
 	// Start should not block. Do the actual work async.
 	go p.run()
@@ -126,7 +165,20 @@ func (p *program) run() {
 
 func (p *program) Stop(s service.Service) error {
 	logger.Println("Stopping Now Playing bot...")
+	if cancelServer != nil {
+		cancelServer()
+	}
 	close(p.exit)
+	return nil
+}
+
+func (p *program) setup() error {
+	if err := loadConfig(); err != nil {
+		return fmt.Errorf("failed to load config: %w", err)
+	}
+	if err := setupLogging(); err != nil {
+		return fmt.Errorf("failed to setup logging: %w", err)
+	}
 	return nil
 }
 
@@ -144,10 +196,39 @@ func loadConfig() error {
 	}
 
 	if err := json.Unmarshal(data, &config); err != nil {
-		return fmt.Errorf("failed to parse config: %w", err)
+		return fmt.Errorf("failed to parse %s: %s", configPath, describeJSONError(data, err))
 	}
 
 	return nil
+}
+
+// describeJSONError adds the line and column to JSON syntax/type errors.
+// The most common mistake is a single backslash in a Windows path
+// ("localhost\p1sqlexpress" must be written with two backslashes).
+func describeJSONError(data []byte, err error) string {
+	var offset int64 = -1
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syn):
+		offset = syn.Offset
+	case errors.As(err, &typ):
+		offset = typ.Offset
+	}
+	if offset < 0 {
+		return err.Error()
+	}
+	if offset > int64(len(data)) {
+		offset = int64(len(data))
+	}
+	before := string(data[:offset])
+	line := strings.Count(before, "\n") + 1
+	col := len(before) - strings.LastIndex(before, "\n")
+	msg := fmt.Sprintf("%v (line %d, column %d)", err, line, col)
+	if strings.Contains(err.Error(), "invalid character") && strings.Contains(err.Error(), "escape") {
+		msg += " - backslashes in JSON strings must be doubled, e.g. C:\\\\path or localhost\\\\p1sqlexpress"
+	}
+	return msg
 }
 
 func setupLogging() error {
@@ -309,10 +390,18 @@ func handleReaction(api *slack.Client, event *slackevents.ReactionAddedEvent, ad
 	switch event.Reaction {
 	case "+1", "thumbsup":
 		logger.Printf("Thumbs up for: %s", song)
-		// TODO: Store upvote in database
+		go func() {
+			if err := updateSongCategory(serviceCtx, song, config.CategoryMapping.OnUpvote, songCatalog, musicOne); err != nil {
+				logger.Printf("Failed to update category for upvote: %v", err)
+			}
+		}()
 	case "-1", "thumbsdown":
 		logger.Printf("Thumbs down for: %s", song)
-		// TODO: Store downvote in database
+		go func() {
+			if err := updateSongCategory(serviceCtx, song, config.CategoryMapping.OnDownvote, songCatalog, musicOne); err != nil {
+				logger.Printf("Failed to update category for downvote: %v", err)
+			}
+		}()
 	}
 }
 
@@ -356,4 +445,93 @@ func parseSongFromMessage(messageText string) string {
 	}
 
 	return ""
+}
+
+func parseSongInfo(song string) (artist, title string, err error) {
+	// Expected format: "Artist - Title"
+	parts := strings.SplitN(song, " - ", 2)
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid song format, expected 'Artist - Title'")
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
+}
+
+// updateSongCategory finds the song's cart and current category in PlayoutONE,
+// maps the category through categoryMap, and pushes the new category to
+// MusicOne Cloud. Songs whose current category is not in the map are left alone.
+func updateSongCategory(ctx context.Context, song string, categoryMap map[string]string, catalog cartLookup, m1 categorySetter) error {
+	artist, title, err := parseSongInfo(song)
+	if err != nil {
+		return fmt.Errorf("failed to parse song info: %w", err)
+	}
+
+	logger.Printf("Looking up cart for artist='%s', title='%s'", artist, title)
+
+	info, err := catalog.Lookup(ctx, artist, title)
+	if errors.Is(err, errCartNotFound) {
+		logger.Printf("Song not found in PlayoutONE: %s - %s", artist, title)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	logger.Printf("Cart: %s, Current category: %s", info.CartID, info.Category)
+
+	newCategory, exists := lookupCategory(categoryMap, info.Category)
+	if !exists {
+		logger.Printf("Current category '%s' not in mapping, skipping update", info.Category)
+		return nil
+	}
+
+	logger.Printf("Moving cart %s from '%s' to '%s' in MusicOne", info.CartID, info.Category, newCategory)
+
+	moves, err := m1.SetCategory(ctx, info.CartID, newCategory)
+	if errors.Is(err, errCartNotInMusicOne) {
+		logger.Printf("Cart %s (%s - %s) is not in MusicOne, nothing to move", info.CartID, artist, title)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("MusicOne category move failed for cart %s: %w", info.CartID, err)
+	}
+
+	if len(moves) == 0 {
+		logger.Printf("MusicOne reported no stations holding cart %s", info.CartID)
+		return nil
+	}
+
+	var problems []string
+	for _, m := range moves {
+		switch m.Result {
+		case "moved":
+			logger.Printf("Station %d: cart %s moved to '%s'", m.StationID, info.CartID, newCategory)
+		case "unchanged":
+			logger.Printf("Station %d: cart %s already in '%s'", m.StationID, info.CartID, newCategory)
+		case "category_not_found":
+			problems = append(problems, fmt.Sprintf("station %d has no category named '%s' (check category_mapping)", m.StationID, newCategory))
+		case "error":
+			problems = append(problems, fmt.Sprintf("station %d: %s", m.StationID, m.Message))
+		default:
+			problems = append(problems, fmt.Sprintf("station %d: unexpected result '%s'", m.StationID, m.Result))
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("cart %s not moved everywhere: %s", info.CartID, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// lookupCategory finds the mapping for a category name, ignoring case and
+// surrounding spaces the way MusicOne matches category names.
+func lookupCategory(categoryMap map[string]string, current string) (string, bool) {
+	if v, ok := categoryMap[current]; ok {
+		return v, true
+	}
+	want := strings.TrimSpace(current)
+	for k, v := range categoryMap {
+		if strings.EqualFold(strings.TrimSpace(k), want) {
+			return v, true
+		}
+	}
+	return "", false
 }
