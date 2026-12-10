@@ -65,9 +65,9 @@ type program struct {
 	api    *slack.Client
 }
 
-// categorySetter pushes a category change for a cart to MusicOne.
+// categorySetter moves a cart into another category in MusicOne.
 type categorySetter interface {
-	SetCategory(ctx context.Context, cartID, category string) (string, error)
+	SetCategory(ctx context.Context, cartID, category string) ([]StationMove, error)
 }
 
 var (
@@ -478,27 +478,60 @@ func updateSongCategory(ctx context.Context, song string, categoryMap map[string
 
 	logger.Printf("Cart: %s, Current category: %s", info.CartID, info.Category)
 
-	newCategory, exists := categoryMap[info.Category]
+	newCategory, exists := lookupCategory(categoryMap, info.Category)
 	if !exists {
 		logger.Printf("Current category '%s' not in mapping, skipping update", info.Category)
 		return nil
 	}
 
-	logger.Printf("Updating cart %s category from '%s' to '%s' in MusicOne", info.CartID, info.Category, newCategory)
+	logger.Printf("Moving cart %s from '%s' to '%s' in MusicOne", info.CartID, info.Category, newCategory)
 
-	result, err := m1.SetCategory(ctx, info.CartID, newCategory)
+	moves, err := m1.SetCategory(ctx, info.CartID, newCategory)
+	if errors.Is(err, errCartNotInMusicOne) {
+		logger.Printf("Cart %s (%s - %s) is not in MusicOne, nothing to move", info.CartID, artist, title)
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("MusicOne sync failed for cart %s: %w", info.CartID, err)
+		return fmt.Errorf("MusicOne category move failed for cart %s: %w", info.CartID, err)
 	}
 
-	switch result {
-	case "updated":
-		logger.Printf("MusicOne updated cart %s to category '%s'", info.CartID, newCategory)
-	case "created":
-		// /sync/media is an upsert: a cart MusicOne didn't know about gets created.
-		logger.Printf("WARNING: MusicOne had no record for cart %s and created one (category '%s') - check MusicOne", info.CartID, newCategory)
-	default:
-		logger.Printf("MusicOne returned '%s' for cart %s", result, info.CartID)
+	if len(moves) == 0 {
+		logger.Printf("MusicOne reported no stations holding cart %s", info.CartID)
+		return nil
+	}
+
+	var problems []string
+	for _, m := range moves {
+		switch m.Result {
+		case "moved":
+			logger.Printf("Station %d: cart %s moved to '%s'", m.StationID, info.CartID, newCategory)
+		case "unchanged":
+			logger.Printf("Station %d: cart %s already in '%s'", m.StationID, info.CartID, newCategory)
+		case "category_not_found":
+			problems = append(problems, fmt.Sprintf("station %d has no category named '%s' (check category_mapping)", m.StationID, newCategory))
+		case "error":
+			problems = append(problems, fmt.Sprintf("station %d: %s", m.StationID, m.Message))
+		default:
+			problems = append(problems, fmt.Sprintf("station %d: unexpected result '%s'", m.StationID, m.Result))
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("cart %s not moved everywhere: %s", info.CartID, strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// lookupCategory finds the mapping for a category name, ignoring case and
+// surrounding spaces the way MusicOne matches category names.
+func lookupCategory(categoryMap map[string]string, current string) (string, bool) {
+	if v, ok := categoryMap[current]; ok {
+		return v, true
+	}
+	want := strings.TrimSpace(current)
+	for k, v := range categoryMap {
+		if strings.EqualFold(strings.TrimSpace(k), want) {
+			return v, true
+		}
+	}
+	return "", false
 }

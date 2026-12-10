@@ -62,10 +62,10 @@ See `config.json.example`. Beyond the Slack and file settings:
 | Key | Purpose |
 |-----|---------|
 | `musicone.api_key` | MusicOne organisation API key |
-| `musicone.base_url` | Optional; defaults to `https://api.musicone.io` |
+| `musicone.base_url` | Your region's API server. US accounts: `https://us.api.musicone.io`. Defaults to `https://api.musicone.io` (EU) |
 | `playoutone.connection_string` | ODBC connection string for PlayoutONE's SQL Server (`<host>\\p1sqlexpress`, database `PlayoutONE_Standard`) |
 | `playoutone.lookup_query` | Optional override for the cart lookup (see below) |
-| `category_mapping.on_downvote` / `on_upvote` | Current category name → new category name |
+| `category_mapping.on_downvote` / `on_upvote` | Current category name → new category name, using your real MusicOne category names (matched ignoring case and surrounding spaces) |
 
 **Finding your Channel ID**:
 - Right-click on the channel in Slack → View channel details
@@ -128,12 +128,13 @@ When someone adds 👍 or 👎 to a "Now playing" message:
 1. The song is parsed from the message as `Artist - Title`.
 2. The bot looks the song up in PlayoutONE's database to get its cart ID (`Audio.UID`) and current category name (`Category.Category`).
 3. The current category is run through `category_mapping` (`on_upvote` or `on_downvote`). If it isn't in the map, nothing happens.
-4. The new category is pushed to MusicOne Cloud with `POST /sync/media` (`{"items":[{"cartId": …, "category": …}]}`).
+4. The song is moved in MusicOne Cloud with `POST /sync/media/category` (`{"cartId": …, "category": …}`), on every station that has it. The log shows each station's result (`moved`, `unchanged`, `category_not_found`, `error`).
 
-Temporary MusicOne failures (network errors, 5xx, `station_restoring`, `station_import_in_progress`) are retried with backoff (30s, 1m, 2m, 4m). The change then reaches PlayoutONE through MusicOne's normal sync.
+Temporary MusicOne failures (network errors, 5xx, `station_restoring`, `station_import_in_progress`) are retried with backoff (30s, 1m, 2m, 4m). The move never creates categories or songs: a category name a station doesn't have, or a cart MusicOne doesn't know, is logged and left alone.
+
+For the move to reach PlayoutONE (so later lookups see the new category), turn it on in CloudSync: under **PlayoutONE station mapping**, select the PlayoutONE station and tick the box next to it.
 
 Notes:
-- `/sync/media` is an upsert. If MusicOne has no record for the cart, it **creates** one; the bot logs a `WARNING` when that happens.
 - The legacy Music 1 version also reset rank and play credits in `CatItems`. MusicOne Cloud manages that itself; the Sync API has no fields for it.
 - The default lookup query is:
 

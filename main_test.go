@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -32,11 +33,11 @@ type fakeSetter struct {
 	calls    int
 	cart     string
 	category string
-	result   string
+	result   []StationMove
 	err      error
 }
 
-func (f *fakeSetter) SetCategory(_ context.Context, cart, category string) (string, error) {
+func (f *fakeSetter) SetCategory(_ context.Context, cart, category string) ([]StationMove, error) {
 	f.calls++
 	f.cart, f.category = cart, category
 	return f.result, f.err
@@ -46,7 +47,7 @@ var downvote = map[string]string{"A": "B", "B": "C"}
 
 func TestUpdateSongCategoryMovesMappedSong(t *testing.T) {
 	lk := &fakeLookup{info: CartInfo{CartID: "12345", Category: "A"}}
-	m1 := &fakeSetter{result: "updated"}
+	m1 := &fakeSetter{result: []StationMove{{StationID: 1, Result: "moved"}, {StationID: 2, Result: "unchanged"}}}
 	if err := updateSongCategory(context.Background(), "Fleetwood Mac - Gypsy", downvote, lk, m1); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +89,27 @@ func TestUpdateSongCategoryErrors(t *testing.T) {
 	}
 }
 
+func TestUpdateSongCategoryStationProblems(t *testing.T) {
+	lk := &fakeLookup{info: CartInfo{CartID: "1", Category: "a "}} // case/space-insensitive mapping
+	for _, moves := range [][]StationMove{
+		{{StationID: 1, Result: "moved"}, {StationID: 2, Result: "category_not_found"}},
+		{{StationID: 1, Result: "error", Message: "ambiguous_category"}},
+	} {
+		m1 := &fakeSetter{result: moves}
+		if err := updateSongCategory(context.Background(), "X - Y", downvote, lk, m1); err == nil {
+			t.Fatalf("expected error for %+v", moves)
+		}
+		if m1.category != "B" {
+			t.Fatalf("mapping not applied: %q", m1.category)
+		}
+	}
+	// Cart unknown to MusicOne is logged, not an error.
+	m1 := &fakeSetter{err: fmt.Errorf("%w: 1", errCartNotInMusicOne)}
+	if err := updateSongCategory(context.Background(), "X - Y", downvote, lk, m1); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testClient(url string) *MusicOneClient {
 	c := NewMusicOneClient(url, "test-key")
 	c.Backoff = func(int) time.Duration { return time.Millisecond }
@@ -96,7 +118,7 @@ func testClient(url string) *MusicOneClient {
 
 func TestSetCategoryRequestShape(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/sync/media" {
+		if r.Method != http.MethodPost || r.URL.Path != "/sync/media/category" {
 			t.Errorf("got %s %s", r.Method, r.URL.Path)
 		}
 		if r.Header.Get("X-Api-Key") != "test-key" {
@@ -107,17 +129,15 @@ func TestSetCategoryRequestShape(t *testing.T) {
 		}
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
-		items := body["items"].([]any)
-		item := items[0].(map[string]any)
-		if body["importMode"] != false || len(items) != 1 || item["cartId"] != "ABC1" || item["category"] != "B" || len(item) != 2 {
+		if body["cartId"] != "ABC1" || body["category"] != "Classic Rock" || len(body) != 2 {
 			t.Errorf("unexpected body %v", body)
 		}
-		w.Write([]byte(`{"results":[{"cartId":"abc1","result":"updated","mediaIds":[45]}],"pendingDrain":true}`))
+		w.Write([]byte(`{"cartId":"ABC1","category":"Classic Rock","results":[{"stationId":1,"mediaId":45,"result":"moved"},{"stationId":2,"mediaId":46,"result":"unchanged"}]}`))
 	}))
 	defer srv.Close()
-	res, err := testClient(srv.URL).SetCategory(context.Background(), "ABC1", "B")
-	if err != nil || res != "updated" {
-		t.Fatalf("res=%q err=%v", res, err)
+	moves, err := testClient(srv.URL+"/").SetCategory(context.Background(), "ABC1", "Classic Rock")
+	if err != nil || len(moves) != 2 || moves[0].Result != "moved" || moves[1].MediaID != 46 {
+		t.Fatalf("moves=%+v err=%v", moves, err)
 	}
 }
 
@@ -126,29 +146,31 @@ func TestSetCategoryRetriesTemporaryErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch atomic.AddInt32(&n, 1) {
 		case 1:
-			w.Write([]byte(`{"results":[{"cartId":"1","result":"error","message":"station_restoring"}]}`))
+			w.Write([]byte(`{"results":[{"stationId":1,"result":"moved"},{"stationId":2,"result":"error","message":"station_restoring"}]}`))
 		case 2:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			w.Write([]byte(`{"error":"service_unavailable"}`))
 		default:
-			w.Write([]byte(`{"results":[{"cartId":"1","result":"updated"}]}`))
+			w.Write([]byte(`{"results":[{"stationId":1,"result":"unchanged"},{"stationId":2,"result":"moved"}]}`))
 		}
 	}))
 	defer srv.Close()
-	res, err := testClient(srv.URL).SetCategory(context.Background(), "1", "B")
-	if err != nil || res != "updated" || n != 3 {
-		t.Fatalf("res=%q err=%v calls=%d", res, err, n)
+	moves, err := testClient(srv.URL).SetCategory(context.Background(), "1", "B")
+	if err != nil || len(moves) != 2 || moves[1].Result != "moved" || n != 3 {
+		t.Fatalf("moves=%+v err=%v calls=%d", moves, err, n)
 	}
 }
 
 func TestSetCategoryPermanentFailures(t *testing.T) {
 	cases := map[string]struct {
-		status int
-		body   string
+		status   int
+		body     string
+		notFound bool
 	}{
-		"unauthorized":      {401, `{"error":"unauthorized"}`},
-		"bad request":       {400, `{"error":[{"path":"items.0","message":"bad"}]}`},
-		"missing from list": {200, `{"results":[],"pendingDrain":false}`},
+		"unauthorized":   {401, `{"error":"unauthorized"}`, false},
+		"bad request":    {400, `{"error":"invalid_payload"}`, false},
+		"no owner":       {409, `{"error":"no_owner"}`, false},
+		"cart not found": {404, `{"error":"cart_not_found"}`, true},
 	}
 	for name, tc := range cases {
 		var n int32
@@ -161,6 +183,9 @@ func TestSetCategoryPermanentFailures(t *testing.T) {
 		srv.Close()
 		if err == nil || n != 1 {
 			t.Fatalf("%s: err=%v calls=%d (want error, no retry)", name, err, n)
+		}
+		if errors.Is(err, errCartNotInMusicOne) != tc.notFound {
+			t.Fatalf("%s: errCartNotInMusicOne=%v", name, errors.Is(err, errCartNotInMusicOne))
 		}
 	}
 }
